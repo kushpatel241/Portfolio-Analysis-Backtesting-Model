@@ -43,3 +43,36 @@ and a breakdown of how the grade was scored.
   (historical share counts aren't available from Yahoo).
 - Investment grade scores Sharpe, alpha, CAGR vs. benchmark and max drawdown 0-3 points
   each: 10-12 Excellent, 7-9 Good, 4-6 Average, 0-3 Poor.
+
+---
+
+# DCF Valuation Website
+
+A static website (`docs/`) that presents three discounted cash flow valuations
+(AltaGas, Keyera and Nebius): football-field summary, forecast charts, the
+EV-to-equity bridge, WACC build, sensitivity heat maps, scenarios, risks, the
+full three-statement model and sources.
+
+| Path | What it is |
+|---|---|
+| `dcf-models/` | Source files: `<Name>_DCF_Model.xlsx` and optional `<Name>_DCF_Summary.docx` |
+| `tools/build_dcf_site.py` | Reads the models and summaries and writes `docs/data/*.js` |
+| `docs/` | The website (`index.html`, `assets/`, generated `data/`, downloadable `files/`) |
+
+## Update or add a valuation
+
+```bash
+pip install openpyxl python-docx
+python tools/build_dcf_site.py
+```
+
+Drop a new `<Name>_DCF_Model.xlsx` (same tab layout: Cover, Dashboard, DCF,
+WACC, Sensitivity, Scenarios, Sources, ...) into `dcf-models/` and re-run the
+script; it appears on the site automatically. Save workbooks in Excel before
+running so cached formula values are current.
+
+## View or publish
+
+Open `docs/index.html` in a browser, no server needed. To publish free on
+GitHub Pages: repository Settings → Pages → Deploy from a branch → select the
+branch and the `/docs` folder.
