@@ -16,9 +16,11 @@ investment grade (Excellent / Good / Average / Poor).
 Usage
 -----
     pip install -r requirements.txt
-    python portfolio_backtest.py
+    python portfolio_backtest.py          # prints the report in the terminal
+    streamlit run app.py                  # opens the website version
 
-Edit the "CUSTOM PORTFOLIO INPUTS" section below to change the portfolio.
+Edit the "CUSTOM PORTFOLIO INPUTS" section below to change the portfolio for
+the terminal version. The website has its own input form.
 
 Methodology notes
 -----------------
@@ -39,7 +41,7 @@ from __future__ import annotations
 
 import sys
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import numpy as np
@@ -48,7 +50,7 @@ import pandas as pd
 try:
     import yfinance as yf
 except ImportError:  # pragma: no cover - dependency guard
-    sys.exit("Missing dependency: install with `pip install yfinance pandas numpy`.")
+    sys.exit("Missing dependency: install with `pip install -r requirements.txt`.")
 
 
 # =============================================================================
@@ -93,10 +95,12 @@ RISK_FREE_RATE = 0.04
 # (0 = frictionless). Applied to the initial purchase and every rebalance.
 TRANSACTION_COST_BPS = 0.0
 
-# What to do when a ticker has no price data at START_DATE (e.g. a recent IPO):
+# What to do with a ticker that started trading after START_DATE (e.g. an IPO):
+#   "join"  - buy it on its first trading day (the portfolio rebalances to
+#             include it); until then its weight is spread over the others
 #   "align" - move the start date forward until every ticker has data
 #   "drop"  - remove those tickers and keep the original start date
-MISSING_DATA_POLICY = "align"
+MISSING_DATA_POLICY = "join"
 
 # =============================================================================
 # END OF INPUTS
@@ -105,8 +109,9 @@ MISSING_DATA_POLICY = "align"
 
 MIN_STOCKS, MAX_STOCKS = 10, 20
 TRADING_DAYS = 252
-VALID_WEIGHTING = {"equal", "market_cap", "custom"}
+WEIGHTING_METHODS = ("equal", "market_cap", "custom")
 REBALANCE_RULES = {"none": None, "monthly": "M", "quarterly": "Q", "yearly": "Y"}
+MISSING_DATA_POLICIES = ("join", "align", "drop")
 
 
 @dataclass
@@ -120,8 +125,8 @@ class Config:
     custom_weights: dict[str, float]
     rebalance: str
     risk_free_rate: float
-    cost_bps: float
-    missing_policy: str
+    cost_bps: float = 0.0
+    missing_policy: str = "join"
 
 
 @dataclass
@@ -134,13 +139,39 @@ class Metrics:
     max_drawdown: float
 
 
+@dataclass
+class BacktestResult:
+    config: Config
+    tickers: list[str]                    # holdings actually used
+    start_weights: pd.Series              # target weights on the first day
+    joined: dict[str, pd.Timestamp]       # late listings -> first trading day
+    portfolio_values: pd.Series
+    benchmark_values: pd.Series
+    portfolio: Metrics
+    benchmark: Metrics
+    alpha: float
+    beta: float
+    outperformance: float
+    rebalances: int
+    grade: str
+    grade_breakdown: list[tuple[str, int]]
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def years(self) -> float:
+        idx = self.portfolio_values.index
+        return (idx[-1] - idx[0]).days / 365.25
+
+
 # -----------------------------------------------------------------------------
 # Configuration & validation
 # -----------------------------------------------------------------------------
 
 def _parse_date(value: str | date | None, default: date) -> date:
-    if value is None:
+    if value is None or value == "":
         return default
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     try:
@@ -149,66 +180,96 @@ def _parse_date(value: str | date | None, default: date) -> date:
         raise ValueError(f"Invalid date {value!r}; expected YYYY-MM-DD.") from exc
 
 
-def build_config() -> Config:
-    tickers = list(dict.fromkeys(t.strip().upper() for t in TICKERS if t.strip()))
-    benchmark = BENCHMARK.strip().upper()
-    weighting = WEIGHTING_METHOD.strip().lower()
-    rebalance = REBALANCE_FREQUENCY.strip().lower()
-    policy = MISSING_DATA_POLICY.strip().lower()
-    start = _parse_date(START_DATE, date.today())
-    end = _parse_date(END_DATE, date.today())
+def make_config(
+    tickers: list[str],
+    benchmark: str = "QQQ",
+    start: str | date | None = "2020-01-01",
+    end: str | date | None = None,
+    initial_investment: float = 10_000.0,
+    weighting: str = "equal",
+    custom_weights: dict[str, float] | None = None,
+    rebalance: str = "quarterly",
+    risk_free_rate: float = 0.04,
+    cost_bps: float = 0.0,
+    missing_policy: str = "join",
+) -> tuple[Config, list[str]]:
+    """Validate and normalize inputs. Returns (config, warnings)."""
+    notes: list[str] = []
+    tickers = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
+    benchmark = benchmark.strip().upper()
+    weighting = weighting.strip().lower()
+    rebalance = rebalance.strip().lower()
+    missing_policy = missing_policy.strip().lower()
+    start_d = _parse_date(start, date.today())
+    end_d = _parse_date(end, date.today())
 
-    if not MIN_STOCKS <= len(tickers) <= MAX_STOCKS:
-        warn(f"Portfolio has {len(tickers)} tickers; {MIN_STOCKS}-{MAX_STOCKS} is recommended.")
     if not tickers:
-        raise ValueError("TICKERS is empty.")
+        raise ValueError("Enter at least one ticker.")
+    if not MIN_STOCKS <= len(tickers) <= MAX_STOCKS:
+        notes.append(f"Portfolio has {len(tickers)} tickers; {MIN_STOCKS}-{MAX_STOCKS} is recommended.")
+    if not benchmark:
+        raise ValueError("Enter a benchmark ticker.")
     if benchmark in tickers:
-        warn(f"Benchmark {benchmark} is also a portfolio holding.")
-    if start >= end:
-        raise ValueError(f"START_DATE ({start}) must be before END_DATE ({end}).")
-    if INITIAL_INVESTMENT <= 0:
-        raise ValueError("INITIAL_INVESTMENT must be positive.")
-    if weighting not in VALID_WEIGHTING:
-        raise ValueError(f"WEIGHTING_METHOD must be one of {sorted(VALID_WEIGHTING)}.")
+        notes.append(f"Benchmark {benchmark} is also a portfolio holding.")
+    if start_d >= end_d:
+        raise ValueError(f"Start date ({start_d}) must be before end date ({end_d}).")
+    if initial_investment <= 0:
+        raise ValueError("Initial investment must be positive.")
+    if weighting not in WEIGHTING_METHODS:
+        raise ValueError(f"Weighting method must be one of {', '.join(WEIGHTING_METHODS)}.")
     if rebalance not in REBALANCE_RULES:
-        raise ValueError(f"REBALANCE_FREQUENCY must be one of {sorted(REBALANCE_RULES)}.")
-    if policy not in {"align", "drop"}:
-        raise ValueError('MISSING_DATA_POLICY must be "align" or "drop".')
-    if not -0.05 <= RISK_FREE_RATE <= 0.25:
-        raise ValueError("RISK_FREE_RATE looks wrong; enter it as a decimal (0.04 = 4%).")
-    if TRANSACTION_COST_BPS < 0:
-        raise ValueError("TRANSACTION_COST_BPS cannot be negative.")
+        raise ValueError(f"Rebalancing frequency must be one of {', '.join(REBALANCE_RULES)}.")
+    if missing_policy not in MISSING_DATA_POLICIES:
+        raise ValueError(f"Missing-data policy must be one of {', '.join(MISSING_DATA_POLICIES)}.")
+    if not -0.05 <= risk_free_rate <= 0.25:
+        raise ValueError("Risk-free rate looks wrong; enter it as a decimal (0.04 = 4%).")
+    if cost_bps < 0:
+        raise ValueError("Transaction cost cannot be negative.")
 
-    custom = {k.strip().upper(): float(v) for k, v in CUSTOM_WEIGHTS.items()}
+    custom = {k.strip().upper(): float(v) for k, v in (custom_weights or {}).items()}
     if weighting == "custom":
         missing = [t for t in tickers if t not in custom]
         extra = [t for t in custom if t not in tickers]
         if missing:
-            raise ValueError(f"CUSTOM_WEIGHTS is missing weights for: {', '.join(missing)}")
+            raise ValueError(f"Custom weights are missing for: {', '.join(missing)}")
         if extra:
-            warn(f"Ignoring CUSTOM_WEIGHTS for tickers not in TICKERS: {', '.join(extra)}")
+            notes.append(f"Ignoring custom weights for tickers not in the portfolio: {', '.join(extra)}")
         if any(custom[t] < 0 for t in tickers):
-            raise ValueError("CUSTOM_WEIGHTS cannot be negative (no short positions).")
+            raise ValueError("Custom weights cannot be negative (no short positions).")
         if sum(custom[t] for t in tickers) <= 0:
-            raise ValueError("CUSTOM_WEIGHTS must sum to a positive number.")
+            raise ValueError("Custom weights must sum to a positive number.")
 
-    return Config(
+    cfg = Config(
         tickers=tickers,
         benchmark=benchmark,
-        start=start,
-        end=end,
-        initial_investment=float(INITIAL_INVESTMENT),
+        start=start_d,
+        end=end_d,
+        initial_investment=float(initial_investment),
         weighting=weighting,
         custom_weights=custom,
         rebalance=rebalance,
-        risk_free_rate=float(RISK_FREE_RATE),
-        cost_bps=float(TRANSACTION_COST_BPS),
-        missing_policy=policy,
+        risk_free_rate=float(risk_free_rate),
+        cost_bps=float(cost_bps),
+        missing_policy=missing_policy,
     )
+    return cfg, notes
 
 
-def warn(message: str) -> None:
-    print(f"  [WARNING] {message}")
+def config_from_inputs() -> tuple[Config, list[str]]:
+    """Build the config from the CUSTOM PORTFOLIO INPUTS section."""
+    return make_config(
+        tickers=TICKERS,
+        benchmark=BENCHMARK,
+        start=START_DATE,
+        end=END_DATE,
+        initial_investment=INITIAL_INVESTMENT,
+        weighting=WEIGHTING_METHOD,
+        custom_weights=CUSTOM_WEIGHTS,
+        rebalance=REBALANCE_FREQUENCY,
+        risk_free_rate=RISK_FREE_RATE,
+        cost_bps=TRANSACTION_COST_BPS,
+        missing_policy=MISSING_DATA_POLICY,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -229,11 +290,14 @@ def download_prices(tickers: list[str], start: date, end: date) -> pd.DataFrame:
             threads=True,
         )
     if raw is None or raw.empty:
-        raise RuntimeError("No price data returned. Check tickers, dates, and your connection.")
+        raise RuntimeError(
+            "No price data returned from Yahoo Finance. Check the tickers, the dates, "
+            "and your internet connection."
+        )
 
     if isinstance(raw.columns, pd.MultiIndex):
         prices = raw["Close"]
-    else:  # single ticker
+    else:  # single ticker, older yfinance
         prices = raw[["Close"]].rename(columns={"Close": tickers[0]})
 
     prices = prices.reindex(columns=tickers)
@@ -241,15 +305,16 @@ def download_prices(tickers: list[str], start: date, end: date) -> pd.DataFrame:
     return prices.sort_index()
 
 
-def clean_prices(prices: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+def clean_prices(prices: pd.DataFrame, cfg: Config, notes: list[str]) -> pd.DataFrame:
     """Drop empty tickers and handle late-starting histories per the policy."""
     stock_cols = [t for t in cfg.tickers if t in prices.columns]
 
     no_data = [t for t in stock_cols if prices[t].dropna().empty]
     if no_data:
-        warn(f"No price data for {', '.join(no_data)} - removed from the portfolio.")
+        notes.append(f"No price data for {', '.join(no_data)} - removed from the portfolio. "
+                     "Check the ticker symbol.")
         stock_cols = [t for t in stock_cols if t not in no_data]
-    if prices[cfg.benchmark].dropna().empty:
+    if cfg.benchmark not in prices.columns or prices[cfg.benchmark].dropna().empty:
         raise RuntimeError(f"No price data for benchmark {cfg.benchmark}.")
     if not stock_cols:
         raise RuntimeError("None of the portfolio tickers returned price data.")
@@ -257,28 +322,40 @@ def clean_prices(prices: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     first_valid = {t: prices[t].first_valid_index() for t in stock_cols + [cfg.benchmark]}
     first_date = prices.index[0]
     late = {t: d for t, d in first_valid.items() if d > first_date}
+    late_stocks = {t: d for t, d in late.items() if t != cfg.benchmark}
+    late_str = ", ".join(f"{t} (from {d.date()})" for t, d in sorted(late_stocks.items(), key=lambda x: x[1]))
 
-    if late:
-        late_str = ", ".join(f"{t} (from {d.date()})" for t, d in sorted(late.items(), key=lambda x: x[1]))
-        if cfg.missing_policy == "drop":
-            late_stocks = [t for t in late if t != cfg.benchmark]
-            if late_stocks:
-                warn(f"Data starts late for {late_str}. Dropping: {', '.join(late_stocks)}.")
-            stock_cols = [t for t in stock_cols if t not in late]
-            if not stock_cols:
-                raise RuntimeError("Every ticker starts after START_DATE; try MISSING_DATA_POLICY = 'align'.")
+    if cfg.missing_policy == "drop" and late_stocks:
+        notes.append(f"Started trading after the start date: {late_str}. Dropped from the portfolio.")
+        stock_cols = [t for t in stock_cols if t not in late_stocks]
+        if not stock_cols:
+            raise RuntimeError("Every ticker starts after the start date; choose the 'join' policy instead.")
+
+    if cfg.missing_policy == "join":
+        # Start once the benchmark and at least one stock are trading.
+        new_start = max(first_valid[cfg.benchmark], min(first_valid[t] for t in stock_cols))
+        joiners = [t for t in stock_cols if first_valid[t] > new_start]
+        if joiners:
+            notes.append("Started trading after the start date and join the portfolio on their first "
+                         "trading day: " + ", ".join(f"{t} ({first_valid[t].date()})" for t in joiners) + ".")
+    else:
         new_start = max(first_valid[t] for t in stock_cols + [cfg.benchmark])
-        if new_start > first_date:
-            warn(f"Data starts late for {late_str}. Backtest start moved to {new_start.date()}.")
-        prices = prices.loc[new_start:]
+        if cfg.missing_policy == "align" and late_stocks:
+            notes.append(f"Started trading after the start date: {late_str}. "
+                         f"Backtest start moved to {new_start.date()}.")
 
-    prices = prices[stock_cols + [cfg.benchmark]].ffill().dropna()
+    if new_start > first_date and cfg.benchmark in late:
+        notes.append(f"Benchmark {cfg.benchmark} data starts {first_valid[cfg.benchmark].date()}.")
+
+    # Forward-fill gaps (holidays, halts) but never before a stock's first price.
+    prices = prices.loc[new_start:, stock_cols + [cfg.benchmark]].ffill()
+    prices = prices[prices[cfg.benchmark].notna()]
     if len(prices) < 2:
-        raise RuntimeError("Not enough overlapping price history to run a backtest.")
+        raise RuntimeError("Not enough price history to run a backtest. Try an earlier start date.")
     if len(prices) < TRADING_DAYS:
-        warn(f"Only {len(prices)} trading days of data; annualized metrics will be noisy.")
+        notes.append(f"Only {len(prices)} trading days of data; annualized metrics will be noisy.")
     if len(stock_cols) < MIN_STOCKS:
-        warn(f"Portfolio now holds {len(stock_cols)} stocks (below the {MIN_STOCKS} minimum).")
+        notes.append(f"Portfolio now holds {len(stock_cols)} stocks (below the {MIN_STOCKS} minimum).")
     return prices
 
 
@@ -287,19 +364,22 @@ def fetch_shares_outstanding(tickers: list[str]) -> pd.Series:
     shares = {}
     for t in tickers:
         value = None
+        ticker = yf.Ticker(t)
         try:
-            value = yf.Ticker(t).fast_info.get("shares")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # newer yfinance marks fast_info deprecated
+                value = ticker.fast_info.get("shares")
         except Exception:
             pass
         if not value:
             try:
-                value = yf.Ticker(t).info.get("sharesOutstanding")
+                value = ticker.info.get("sharesOutstanding")
             except Exception:
                 pass
         if not value:
             raise RuntimeError(
                 f"Could not get shares outstanding for {t}; market-cap weighting unavailable. "
-                "Use 'equal' or 'custom' weighting instead."
+                "Use equal or custom weighting instead."
             )
         shares[t] = float(value)
     return pd.Series(shares)
@@ -314,7 +394,7 @@ def target_weights(cfg: Config, tickers: list[str], prices_today: pd.Series,
     if cfg.weighting == "equal":
         w = pd.Series(1.0, index=tickers)
     elif cfg.weighting == "custom":
-        w = pd.Series({t: cfg.custom_weights[t] for t in tickers})
+        w = pd.Series({t: cfg.custom_weights[t] for t in tickers}, dtype=float)
     else:  # market_cap
         w = shares_out[tickers] * prices_today[tickers]
     total = w.sum()
@@ -329,33 +409,45 @@ def rebalance_dates(index: pd.DatetimeIndex, frequency: str) -> set[pd.Timestamp
     if rule is None:
         return set()
     periods = index.to_period(rule)
-    is_new = periods != np.roll(periods, 1)
+    is_new = np.asarray(periods != np.roll(periods, 1))
     is_new[0] = False
     return set(index[is_new])
 
 
 def simulate_portfolio(prices: pd.DataFrame, cfg: Config, tickers: list[str],
                        shares_out: pd.Series | None) -> tuple[pd.Series, int]:
-    """Simulate daily portfolio value. Returns (value series, number of rebalances)."""
+    """
+    Simulate daily portfolio value. Returns (value series, number of rebalances).
+
+    A stock without a price yet (not listed) holds no shares. The portfolio
+    rebalances on schedule, and also on the day a new stock starts trading.
+    """
     cost_rate = cfg.cost_bps / 10_000
     px = prices[tickers]
-    rebal_days = rebalance_dates(px.index, cfg.rebalance)
+    scheduled = rebalance_dates(px.index, cfg.rebalance)
+
+    def rebalance(value: float, row: pd.Series, active: list[str]) -> pd.Series:
+        weights = target_weights(cfg, active, row, shares_out)
+        holdings = pd.Series(0.0, index=tickers)
+        holdings[active] = value * weights / row[active]
+        return holdings
 
     first = px.iloc[0]
-    weights = target_weights(cfg, tickers, first, shares_out)
-    investable = cfg.initial_investment * (1 - cost_rate)
-    holdings = investable * weights / first
+    active = [t for t in tickers if pd.notna(first[t])]
+    holdings = rebalance(cfg.initial_investment * (1 - cost_rate), first, active)
 
     values = np.empty(len(px))
     rebalances = 0
     for i, (day, row) in enumerate(px.iterrows()):
-        value = float((holdings * row).sum())
-        if day in rebal_days:
-            weights = target_weights(cfg, tickers, row, shares_out)
-            target_value = value * weights
-            turnover = float((target_value - holdings * row).abs().sum())
+        priced = row.fillna(0.0)
+        value = float((holdings * priced).sum())
+        now_active = [t for t in tickers if pd.notna(row[t])]
+        if day in scheduled or len(now_active) != len(active):
+            new_holdings = rebalance(value, row, now_active)
+            turnover = float(((new_holdings - holdings) * priced).abs().sum())
             value -= turnover * cost_rate
-            holdings = value * weights / row
+            holdings = rebalance(value, row, now_active)
+            active = now_active
             rebalances += 1
         values[i] = value
 
@@ -389,10 +481,12 @@ def compute_metrics(values: pd.Series, initial: float, rf: float) -> Metrics:
     sharpe = float(excess.mean() / std * np.sqrt(TRADING_DAYS)) if std > 0 else float("nan")
     volatility = float(returns.std(ddof=1) * np.sqrt(TRADING_DAYS))
 
-    running_peak = values.cummax()
-    max_dd = float((values / running_peak - 1).min())
-
+    max_dd = float(drawdown_series(values).min())
     return Metrics(final, total_return, cagr, volatility, sharpe, max_dd)
+
+
+def drawdown_series(values: pd.Series) -> pd.Series:
+    return values / values.cummax() - 1
 
 
 def alpha_beta(portfolio: pd.Series, benchmark: pd.Series, rf: float) -> tuple[float, float]:
@@ -400,8 +494,10 @@ def alpha_beta(portfolio: pd.Series, benchmark: pd.Series, rf: float) -> tuple[f
     r_p = portfolio.pct_change().dropna() - daily_rf(rf)
     r_b = benchmark.pct_change().dropna() - daily_rf(rf)
     r_p, r_b = r_p.align(r_b, join="inner")
+    if len(r_b) < 2:
+        return float("nan"), float("nan")
     var_b = r_b.var(ddof=1)
-    if len(r_b) < 2 or var_b == 0:
+    if var_b == 0:
         return float("nan"), float("nan")
     beta = float(r_p.cov(r_b) / var_b)
     daily_alpha = r_p.mean() - beta * r_b.mean()
@@ -412,6 +508,15 @@ def alpha_beta(portfolio: pd.Series, benchmark: pd.Series, rf: float) -> tuple[f
 # -----------------------------------------------------------------------------
 # Investment grade
 # -----------------------------------------------------------------------------
+
+GRADE_RULES = [
+    # (label, thresholds for 1 / 2 / 3 points)
+    ("Sharpe ratio", (0.5, 1.0, 1.5)),
+    ("Alpha", (-0.02, 0.0, 0.05)),
+    ("CAGR vs. benchmark", (-0.02, 0.0, 0.03)),
+    ("Max drawdown", (-0.50, -0.35, -0.20)),
+]
+
 
 def _score(value: float, thresholds: tuple[float, float, float]) -> int:
     """0-3 points: one point for each threshold the value meets or beats."""
@@ -429,12 +534,8 @@ def investment_grade(port: Metrics, bench: Metrics, alpha: float) -> tuple[str, 
       Downside protection   Max drawdown             >= -50% / -35% / -20%
     Grade: 10-12 Excellent, 7-9 Good, 4-6 Average, 0-3 Poor.
     """
-    breakdown = [
-        ("Sharpe ratio", _score(port.sharpe, (0.5, 1.0, 1.5))),
-        ("Alpha", _score(alpha, (-0.02, 0.0, 0.05))),
-        ("CAGR vs. benchmark", _score(port.cagr - bench.cagr, (-0.02, 0.0, 0.03))),
-        ("Max drawdown", _score(port.max_drawdown, (-0.50, -0.35, -0.20))),
-    ]
+    values = [port.sharpe, alpha, port.cagr - bench.cagr, port.max_drawdown]
+    breakdown = [(label, _score(v, th)) for (label, th), v in zip(GRADE_RULES, values)]
     total = sum(points for _, points in breakdown)
     if total >= 10:
         grade = "Excellent"
@@ -448,7 +549,57 @@ def investment_grade(port: Metrics, bench: Metrics, alpha: float) -> tuple[str, 
 
 
 # -----------------------------------------------------------------------------
-# Reporting
+# Backtest
+# -----------------------------------------------------------------------------
+
+def run_backtest(cfg: Config, notes: list[str] | None = None,
+                 prices: pd.DataFrame | None = None) -> BacktestResult:
+    """
+    Run a full backtest. `prices` may be passed in (adjusted closes for the
+    tickers and benchmark) to skip the download, e.g. when cached.
+    """
+    notes = list(notes or [])
+    if prices is None:
+        prices = download_prices(cfg.tickers + [cfg.benchmark], cfg.start, cfg.end)
+    prices = clean_prices(prices, cfg, notes)
+    tickers = [c for c in prices.columns if c != cfg.benchmark]
+
+    shares_out = fetch_shares_outstanding(tickers) if cfg.weighting == "market_cap" else None
+
+    first = prices[tickers].iloc[0]
+    first_active = [t for t in tickers if pd.notna(first[t])]
+    start_weights = target_weights(cfg, first_active, first, shares_out)
+    joined = {t: prices[t].first_valid_index() for t in tickers if t not in first_active}
+
+    port_values, rebalances = simulate_portfolio(prices, cfg, tickers, shares_out)
+    bench_values = simulate_benchmark(prices, cfg)
+
+    port = compute_metrics(port_values, cfg.initial_investment, cfg.risk_free_rate)
+    bench = compute_metrics(bench_values, cfg.initial_investment, cfg.risk_free_rate)
+    alpha, beta = alpha_beta(port_values, bench_values, cfg.risk_free_rate)
+    grade, breakdown = investment_grade(port, bench, alpha)
+
+    return BacktestResult(
+        config=cfg,
+        tickers=tickers,
+        start_weights=start_weights,
+        joined=joined,
+        portfolio_values=port_values,
+        benchmark_values=bench_values,
+        portfolio=port,
+        benchmark=bench,
+        alpha=alpha,
+        beta=beta,
+        outperformance=port.total_return - bench.total_return,
+        rebalances=rebalances,
+        grade=grade,
+        grade_breakdown=breakdown,
+        warnings=notes,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Terminal report
 # -----------------------------------------------------------------------------
 
 def money(x: float) -> str:
@@ -465,99 +616,86 @@ def num(x: float) -> str:
     return "n/a" if np.isnan(x) else f"{x:.2f}"
 
 
-def print_report(cfg: Config, tickers: list[str], weights: pd.Series, prices: pd.DataFrame,
-                 port: Metrics, bench: Metrics, alpha: float, beta: float,
-                 rebalances: int, grade: str, breakdown: list[tuple[str, int]]) -> None:
+def summary_rows(r: BacktestResult) -> list[tuple[str, str]]:
+    """The headline metrics, in display order."""
+    return [
+        ("Initial Investment", money(r.config.initial_investment)),
+        ("Final Portfolio Value", money(r.portfolio.final_value)),
+        ("Benchmark Final Value", money(r.benchmark.final_value)),
+        ("Total Return %", pct(r.portfolio.total_return)),
+        ("CAGR", pct(r.portfolio.cagr)),
+        ("Sharpe Ratio", num(r.portfolio.sharpe)),
+        ("Max Drawdown", pct(r.portfolio.max_drawdown)),
+        ("Alpha (annualized)", pct(r.alpha, signed=True)),
+        ("Beta", num(r.beta)),
+        ("Outperformance %", pct(r.outperformance, signed=True)),
+        ("Investment Grade", r.grade.upper()),
+    ]
+
+
+def comparison_rows(r: BacktestResult) -> list[tuple[str, str, str]]:
+    p, b = r.portfolio, r.benchmark
+    return [
+        ("Final Value", money(p.final_value), money(b.final_value)),
+        ("Total Return", pct(p.total_return), pct(b.total_return)),
+        ("CAGR", pct(p.cagr), pct(b.cagr)),
+        ("Volatility (annualized)", pct(p.volatility), pct(b.volatility)),
+        ("Sharpe Ratio", num(p.sharpe), num(b.sharpe)),
+        ("Max Drawdown", pct(p.max_drawdown), pct(b.max_drawdown)),
+    ]
+
+
+def print_report(r: BacktestResult) -> None:
+    cfg = r.config
     line = "=" * 64
     sub = "-" * 64
-    start, end = prices.index[0].date(), prices.index[-1].date()
-    years = (prices.index[-1] - prices.index[0]).days / 365.25
-    outperformance = port.total_return - bench.total_return
+    idx = r.portfolio_values.index
+
+    for note in r.warnings:
+        print(f"  [WARNING] {note}")
 
     print(f"\n{line}\n{'PORTFOLIO BACKTEST REPORT':^64}\n{line}")
-    print(f"  Period            : {start} to {end} ({years:.1f} years, {len(prices)} trading days)")
+    print(f"  Period            : {idx[0].date()} to {idx[-1].date()} "
+          f"({r.years:.1f} years, {len(idx)} trading days)")
     print(f"  Benchmark         : {cfg.benchmark}")
     print(f"  Weighting         : {cfg.weighting.replace('_', ' ').title()}")
-    print(f"  Rebalancing       : {cfg.rebalance.title()} ({rebalances} rebalances)")
+    print(f"  Rebalancing       : {cfg.rebalance.title()} ({r.rebalances} rebalances)")
     print(f"  Risk-free rate    : {cfg.risk_free_rate:.2%}")
     if cfg.cost_bps:
         print(f"  Transaction cost  : {cfg.cost_bps:g} bps")
 
-    print(f"\n  Starting allocation ({len(tickers)} stocks):")
-    for t, w in weights.sort_values(ascending=False).items():
+    print(f"\n  Starting allocation ({len(r.start_weights)} stocks):")
+    for t, w in r.start_weights.sort_values(ascending=False).items():
         print(f"    {t:<8}{w:>8.2%}")
+    for t, d in sorted(r.joined.items(), key=lambda x: x[1]):
+        print(f"    {t:<8}{'joins ' + str(d.date()):>18}")
 
     print(f"\n{sub}\n  {'RESULTS':<30}\n{sub}")
-    rows = [
-        ("Initial Investment", money(cfg.initial_investment)),
-        ("Final Portfolio Value", money(port.final_value)),
-        ("Benchmark Final Value", money(bench.final_value)),
-        ("Total Return %", pct(port.total_return)),
-        ("CAGR", pct(port.cagr)),
-        ("Sharpe Ratio", num(port.sharpe)),
-        ("Max Drawdown", pct(port.max_drawdown)),
-        ("Alpha (annualized)", pct(alpha, signed=True)),
-        ("Beta", num(beta)),
-        ("Outperformance %", pct(outperformance, signed=True)),
-        ("Investment Grade", grade.upper()),
-    ]
-    for label, value in rows:
+    for label, value in summary_rows(r):
         print(f"  {label:<30}{value:>20}")
 
     print(f"\n{sub}\n  {'PORTFOLIO vs. BENCHMARK':<30}{'Portfolio':>15}{cfg.benchmark:>15}\n{sub}")
-    comparison = [
-        ("Final Value", money(port.final_value), money(bench.final_value)),
-        ("Total Return", pct(port.total_return), pct(bench.total_return)),
-        ("CAGR", pct(port.cagr), pct(bench.cagr)),
-        ("Volatility (annualized)", pct(port.volatility), pct(bench.volatility)),
-        ("Sharpe Ratio", num(port.sharpe), num(bench.sharpe)),
-        ("Max Drawdown", pct(port.max_drawdown), pct(bench.max_drawdown)),
-    ]
-    for label, p, b in comparison:
+    for label, p, b in comparison_rows(r):
         print(f"  {label:<30}{p:>15}{b:>15}")
 
     print(f"\n{sub}\n  INVESTMENT GRADE BREAKDOWN (0-3 points each)\n{sub}")
-    for label, points in breakdown:
+    for label, points in r.grade_breakdown:
         print(f"  {label:<30}{'#' * points:<4}{points}/3")
-    total = sum(p for _, p in breakdown)
-    print(f"  {'Total':<30}{'':<4}{total}/12  ->  {grade}")
+    total = sum(p for _, p in r.grade_breakdown)
+    print(f"  {'Total':<30}{'':<4}{total}/12  ->  {r.grade}")
     print("  Scale: 10-12 Excellent | 7-9 Good | 4-6 Average | 0-3 Poor")
     print(f"{line}\n")
 
 
-# -----------------------------------------------------------------------------
-# Main
-# -----------------------------------------------------------------------------
-
-def run() -> None:
-    cfg = build_config()
+def main() -> None:
+    cfg, notes = config_from_inputs()
     print(f"Downloading prices for {len(cfg.tickers)} stocks + {cfg.benchmark} "
           f"({cfg.start} to {cfg.end})...")
-
-    raw = download_prices(cfg.tickers + [cfg.benchmark], cfg.start, cfg.end)
-    prices = clean_prices(raw, cfg)
-    tickers = [c for c in prices.columns if c != cfg.benchmark]
-
-    shares_out = None
-    if cfg.weighting == "market_cap":
-        print("Fetching shares outstanding for market-cap weights...")
-        shares_out = fetch_shares_outstanding(tickers)
-
-    start_weights = target_weights(cfg, tickers, prices[tickers].iloc[0], shares_out)
-    port_values, rebalances = simulate_portfolio(prices, cfg, tickers, shares_out)
-    bench_values = simulate_benchmark(prices, cfg)
-
-    port = compute_metrics(port_values, cfg.initial_investment, cfg.risk_free_rate)
-    bench = compute_metrics(bench_values, cfg.initial_investment, cfg.risk_free_rate)
-    alpha, beta = alpha_beta(port_values, bench_values, cfg.risk_free_rate)
-    grade, breakdown = investment_grade(port, bench, alpha)
-
-    print_report(cfg, tickers, start_weights, prices, port, bench,
-                 alpha, beta, rebalances, grade, breakdown)
+    print_report(run_backtest(cfg, notes))
 
 
 if __name__ == "__main__":
     try:
-        run()
+        main()
     except (ValueError, RuntimeError) as exc:
         sys.exit(f"\nError: {exc}")
