@@ -171,3 +171,11 @@ footer p{max-width:none}
   .heat td{font-size:13px;padding:7px 4px}
 }
 @media(prefers-reduced-motion:no-preference){.track .bar{transition:left .5s ease,width .5s ease}}
+.team{display:grid;grid-template-columns:repeat(auto-fill,minmax(15em,1fr));gap:16px;margin-top:20px}
+.member{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:4px}
+.member .ini{width:44px;height:44px;border-radius:50%;background:var(--dusk);color:var(--bg);display:grid;place-items:center;font:500 16px/1 var(--display);margin-bottom:10px}
+.member h3{margin:0;font-size:19px}
+.member .role{color:var(--mint);font-size:14px}
+.member p{color:var(--mute);font-size:14px;margin:8px 0 10px}
+.member a{margin-top:auto;font-size:14px;color:var(--mute);min-height:24px}
+.member a:hover{color:var(--ink)}

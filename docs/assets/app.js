@@ -6,6 +6,16 @@ const nav = document.getElementById('nav');
 const embedded = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
 
 const SECTOR = { altagas: 'Utilities and midstream', keyera: 'Midstream', nebius: 'AI cloud infrastructure' };
+const TEAM = [
+  { name: 'Kush Patel', role: 'Co-Founder', line: 'Builds the club\'s three-statement and DCF valuation models.' },
+  { name: 'Ethan Anandarajah', role: 'Co-Founder', line: 'BBA Finance at Laurier. Global Markets analyst at RBC Capital Markets; previously Wealthsimple.', url: 'https://www.linkedin.com/in/ethan-anandarajah/' },
+  { name: 'Jainil Shah', role: 'Senior Analyst', line: 'BBA at Laurier. Incoming at IMCO; previously Libro Credit Union and Canada Post.', url: 'https://www.linkedin.com/in/jainil--shah/' },
+  { name: 'Dhyey Patel', role: 'Senior Analyst', line: 'BBA Finance at Laurier and Math & CS at Waterloo. Technology consultant at BDO.', url: 'https://www.linkedin.com/in/pdhyey/' },
+  { name: 'Omran Wahabi', role: 'Senior Analyst', line: 'CS and BBA at Laurier. Previously a data analyst at Bell.', url: 'https://www.linkedin.com/in/omranw/' },
+  { name: 'Michael Ardagh', role: 'Equity Research Analyst', line: 'BBA at Laurier. LIFA member and BDO Case Competition semifinalist.', url: 'https://www.linkedin.com/in/michael-ardagh-b4271a296/' },
+  { name: 'Krishna Mistry', role: 'Equity Research Analyst', line: 'BBA Finance at Guelph-Humber. Completed three growth-strategy projects.', url: 'https://www.linkedin.com/in/kmistryfinance/' },
+  { name: 'Shlok Shah', role: 'Equity Research Analyst', line: 'BMOS at Western. Legal and records experience at Fleck Law.', url: 'https://www.linkedin.com/in/shlok-shah-b85093451/' },
+];
 const MODEL_SHEETS = ['Assumptions', '2026 Bridge', 'Income Statement', 'Balance Sheet', 'Cash Flow', 'Operating Build', 'Debt & Equity', 'Ratios'];
 
 /* ---------- formatting ---------- */
@@ -193,16 +203,10 @@ function home() {
     <div class="legend"><span><i style="background:var(--dusk)"></i>Downside to upside scenario value</span><span><i style="background:var(--mint)"></i>Base case above price</span><span><i style="background:var(--rose)"></i>Base case below price</span><span>Log scale, value as a multiple of the share price</span></div>
   </div></section>
   <section class="band sec"><div class="wrap"><h2>The valuations</h2><div class="cols3">${cards}</div></div></section>
-  <section class="band sec"><div class="wrap"><h2>How every model is built</h2>
-    <div class="cols prose"><ul>
-      <li><strong>Three linked statements.</strong> Reported history (as filed) and a five-to-nine-year forecast driven from one assumptions tab, with Base, Upside and Downside cases on a single switch.</li>
-      <li><strong>Unlevered free cash flow.</strong> NOPAT on a cash-tax basis plus D&amp;A, less capex and working-capital investment, discounted from the valuation date with a stub period and the mid-year convention.</li>
-      <li><strong>Bottom-up cost of capital.</strong> CAPM with an industry unlevered beta relevered for the company's own capital structure; cost of debt from rating spreads or actual borrowing rates.</li>
-    </ul><ul>
-      <li><strong>Terminal value two ways.</strong> The value-driver formula, where growth must be funded by reinvestment at RONIC, cross-checked with an exit multiple and a reverse DCF of the current price.</li>
-      <li><strong>Stress-tested.</strong> Closed-form sensitivity grids for WACC, growth, exit multiple and RONIC, a football field, and probability-weighted scenarios.</li>
-      <li><strong>Audit trail.</strong> Integrity checks (balance sheet, cash, debt schedule, sensitivities) all pass, and every figure in the written summaries ties back to a model cell.</li>
-    </ul></div></div></section>`;
+  <section class="band sec"><div class="wrap"><h2>Meet the team</h2>
+    <div class="team">${TEAM.map(p => `<div class="member"><span class="ini" aria-hidden="true">${esc(p.name.split(' ').map(w => w[0]).join(''))}</span>
+      <h3>${esc(p.name)}</h3><span class="role">${esc(p.role)}</span><p>${esc(p.line)}</p>
+      ${p.url ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">LinkedIn</a>` : ''}</div>`).join('')}</div></div></section>`;
 }
 
 function company(d) {
